@@ -9,12 +9,14 @@ import (
 	"os"
 	"time"
 
-	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"tallyconnector2/internal/config"
 )
 
-const serviceName = "TallyConnector2Agent"
+// serviceName is unique to this project (never a generic name another connector could use).
+const serviceName = config.ServiceName
 
 func isService() bool {
 	ok, err := svc.IsWindowsService()
@@ -83,7 +85,7 @@ func installService() error {
 		return errors.New("the service is already installed")
 	}
 	s, err := m.CreateService(serviceName, exe, mgr.Config{
-		DisplayName:      "Tally Connector 2 - Local Tally Agent",
+		DisplayName:      "Excel to Tally Connector",
 		Description:      "Relays authorized Excel imports from the cloud importer to TallyPrime on this PC (outbound connection only).",
 		StartType:        mgr.StartAutomatic,
 		DelayedAutoStart: true,
@@ -118,19 +120,4 @@ func uninstallService() error {
 	}
 	fmt.Println("Service removed:", serviceName)
 	return nil
-}
-
-func rawMachineID() string {
-	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Cryptography`, registry.QUERY_VALUE|registry.WOW64_64KEY)
-	if err != nil {
-		h, _ := os.Hostname()
-		return h
-	}
-	defer k.Close()
-	v, _, err := k.GetStringValue("MachineGuid")
-	if err != nil {
-		h, _ := os.Hostname()
-		return h
-	}
-	return v
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -40,6 +41,23 @@ type Agent struct {
 	Log      *slog.Logger
 	// OnStatus is told the device status the server reports (PENDING, APPROVED).
 	OnStatus func(string)
+	// OnLink is told when the link to the server opens (true) or closes (false).
+	OnLink func(bool)
+	// OnInventory is told the TallyPrime instances and companies last sent to the server.
+	OnInventory func([]Instance)
+	// OnUpdate installs an update the server offers. It is called only while no request is in flight, and reports
+	// its progress (downloading, installing, failed: ...) through report. Nil: this install cannot update itself.
+	OnUpdate func(ctx context.Context, offer UpdateOffer, report func(state, detail string))
+	// ConfirmRemoval asks the person at this PC whether the website may remove the connector (true: yes).
+	// StartRemoval starts the uninstaller, which reports the result to the server itself. Nil: cannot remove itself.
+	ConfirmRemoval func() bool
+	StartRemoval   func(removalID string) error
+
+	updating     atomic.Bool
+	removing     atomic.Bool
+	closing      atomic.Bool // removal confirmed: TallyPrime requests are refused
+	removalMu    sync.Mutex
+	removalReply map[string]chan removalMsg
 
 	portMu   sync.Mutex
 	portLock map[int]*sync.Mutex
@@ -128,6 +146,10 @@ func (a *Agent) session(parent context.Context) error {
 	c := &conn{ws: ws, lastHeard: time.Now()}
 	defer ws.CloseNow()
 	a.Log.Info("connected to the server", "url", a.URL)
+	if a.OnLink != nil {
+		a.OnLink(true)
+		defer a.OnLink(false)
+	}
 
 	approved := make(chan struct{}, 1)
 	go a.watch(ctx, c, cancel, approved)
@@ -155,11 +177,22 @@ func (a *Agent) session(parent context.Context) error {
 			a.status(m, approved)
 		case "ping":
 			_ = c.send(ctx, map[string]any{"type": "pong", "at": time.Now().UTC().Format(time.RFC3339)})
+		case "update":
+			var offer UpdateOffer
+			if json.Unmarshal(data, &offer) == nil {
+				go a.update(ctx, c, offer)
+			}
 		case "inventory-request":
 			go a.sendInventory(ctx, c, true)
+		case "uninstall", "uninstall-go", "uninstall-cancel":
+			a.removalMessage(ctx, c, data)
 		case "tally", "result":
 			var req Request
 			if json.Unmarshal(data, &req) != nil || req.RequestID == "" {
+				continue
+			}
+			if req.Type == "tally" && a.closing.Load() {
+				_ = c.send(ctx, fail(req, false, "The connector on this PC is being removed."))
 				continue
 			}
 			go func() {
@@ -231,6 +264,9 @@ func (a *Agent) sendInventory(ctx context.Context, c *conn, force bool) {
 	lastInvMu.Unlock()
 	if same && !force {
 		return
+	}
+	if a.OnInventory != nil {
+		a.OnInventory(inv)
 	}
 	if err := c.send(ctx, map[string]any{"type": "inventory", "instances": inv}); err != nil {
 		a.Log.Warn("could not send the inventory", "err", err)

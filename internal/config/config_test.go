@@ -20,3 +20,16 @@ func TestSocketURL(t *testing.T) {
 		t.Errorf("base: %s", b)
 	}
 }
+
+func TestPerUserDataDir(t *testing.T) {
+	local := `C:\Users\u\AppData\Local`
+	if got := perUserDataDir(local+`\Programs\ExcelTallyConnector\tally-agent.exe`, local); got != local+`\ExcelTallyConnector` {
+		t.Fatalf("per-user install: %q", got)
+	}
+	if got := perUserDataDir(`C:\Program Files\TallyConnector2\tally-agent.exe`, local); got != "" {
+		t.Fatalf("other folder must keep the service data dir, got %q", got)
+	}
+	if got := perUserDataDir(local+`\Programs\ExcelTallyConnector\tally-agent.exe`, ""); got != "" {
+		t.Fatalf("no LOCALAPPDATA: %q", got)
+	}
+}

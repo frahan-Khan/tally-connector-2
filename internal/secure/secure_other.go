@@ -7,7 +7,7 @@ import "errors"
 const Supported = false
 
 // Without DPAPI the credential is stored as-is in a file readable only by its owner (0600).
-func Protect(plain []byte) ([]byte, error) { return append([]byte("plain:"), plain...), nil }
+func Protect(plain []byte, _ bool) ([]byte, error) { return append([]byte("plain:"), plain...), nil }
 
 func Unprotect(enc []byte) ([]byte, error) {
 	if len(enc) < 6 || string(enc[:6]) != "plain:" {

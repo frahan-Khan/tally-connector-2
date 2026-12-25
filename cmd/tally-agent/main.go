@@ -4,17 +4,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -25,15 +20,22 @@ import (
 	"tallyconnector2/internal/config"
 	"tallyconnector2/internal/journal"
 	"tallyconnector2/internal/link"
+	"tallyconnector2/internal/pairing"
 	"tallyconnector2/internal/tally"
 )
 
-var version = "1.1.0"
+var version = "1.4.0"
+
+// attachConsole lets the windows-subsystem build (no window when started at sign-in) print for command-line use.
+var attachConsole = func() {}
 
 func main() {
 	if isService() {
 		runService()
 		return
+	}
+	if len(os.Args) < 2 || os.Args[1] != "background" {
+		attachConsole()
 	}
 	if len(os.Args) < 2 {
 		usage()
@@ -43,6 +45,8 @@ func main() {
 	switch os.Args[1] {
 	case "pair":
 		err = pair(os.Args[2:])
+	case "background":
+		err = background()
 	case "run":
 		err = runCmd(os.Args[2:])
 	case "status":
@@ -69,6 +73,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `Local Tally Agent `+version+`
 
   tally-agent pair --server https://importer.example.com --code ABCD-EFGH [--name "Accounts PC"] [--ports 9000,9001] [--no-discover]
+  tally-agent background                                 run hidden for this Windows user (started at sign-in by the setup)
   tally-agent run [--ports 9000,9001] [--no-discover]   run in this window (Ctrl+C to stop)
   tally-agent install-service                          run automatically as a Windows service (administrator)
   tally-agent uninstall-service
@@ -89,54 +94,32 @@ func pair(args []string) error {
 	if *server == "" || *code == "" {
 		return errors.New("--server and --code are required")
 	}
-	base, err := config.HTTPBase(*server, *insecure)
-	if err != nil {
+	if _, err := config.HTTPBase(*server, *insecure); err != nil {
 		return err
 	}
-	host, _ := os.Hostname()
 	dev := strings.TrimSpace(*name)
-	if dev == "" {
-		dev = host
-	}
-	body, _ := json.Marshal(map[string]string{"code": *code, "deviceName": dev, "hostname": host, "machineId": machineID(), "agentVersion": version})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, base+"/agent-api/pair", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("cannot reach %s: %w", base, err)
-	}
-	defer res.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if res.StatusCode != http.StatusOK {
-		var e struct{ Message string }
-		_ = json.Unmarshal(raw, &e)
-		if e.Message == "" {
-			e.Message = res.Status
-		}
-		return fmt.Errorf("pairing failed: %s", e.Message)
-	}
-	var p struct{ AgentID, Secret, VerifyCode, Status string }
-	if err := json.Unmarshal(raw, &p); err != nil || p.AgentID == "" || p.Secret == "" {
-		return errors.New("unexpected answer from the server")
-	}
-	cfg, _ := config.Load()
-	cfg.Server, cfg.AgentID, cfg.DeviceName, cfg.VerifyCode, cfg.AllowInsecure = *server, p.AgentID, dev, p.VerifyCode, *insecure
+	var err error
+	cfgPorts := []int(nil)
 	if *ports != "" {
-		if cfg.Ports, err = parsePorts(*ports); err != nil {
+		if cfgPorts, err = parsePorts(*ports); err != nil {
 			return err
 		}
 	}
-	cfg.Discover = !*noDiscover
-	if err := config.SaveSecret(p.Secret); err != nil {
-		return err
+	r, err := pairing.Pair(context.Background(), *server, *code, dev, version, *insecure)
+	if err != nil {
+		return fmt.Errorf("pairing failed: %w", err)
 	}
+	cfg, _ := config.Load()
+	if cfgPorts != nil {
+		cfg.Ports = cfgPorts
+	}
+	cfg.Discover = !*noDiscover
 	if err := config.Save(cfg); err != nil {
 		return err
 	}
+	dev = r.DeviceName
 	fmt.Printf("\nPaired as '%s'.\n\n  Confirmation code:  %s\n\nType this code in the browser (Devices page) to approve this PC. Nothing can be imported until you do.\n"+
-		"Then start the agent: 'tally-agent run', or 'tally-agent install-service' to run it automatically.\n", dev, p.VerifyCode)
+		"Then start the agent: 'tally-agent run', or 'tally-agent install-service' to run it automatically.\n", dev, r.VerifyCode)
 	return nil
 }
 
@@ -150,11 +133,6 @@ func parsePorts(s string) ([]int, error) {
 		out = append(out, p)
 	}
 	return out, nil
-}
-
-func machineID() string {
-	h := sha256.Sum256([]byte(rawMachineID()))
-	return hex.EncodeToString(h[:16]) // a hash, not the Windows MachineGuid itself
 }
 
 // newAgent builds the agent from the saved pairing.
@@ -192,12 +170,10 @@ func newAgent(logger *slog.Logger, overridePorts string, noDiscover bool) (*link
 	}
 	a := &link.Agent{URL: url, AgentID: cfg.AgentID, Secret: secret, Version: version, Ports: cfg.Ports, Discover: cfg.Discover,
 		Tally: tally.NewClient(), Journal: j, Log: logger}
-	a.OnStatus = func(s string) {
-		if s == "PENDING" {
-			logger.Warn("waiting for approval in the browser", "confirmationCode", cfg.VerifyCode)
-		} else {
-			logger.Info("device status", "status", s)
-		}
+	observe(a, logger, cfg.VerifyCode)
+	if config.PerUser() {
+		a.OnUpdate = selfUpdate(cfg, logger)
+		enableRemoval(a, cfg, logger)
 	}
 	return a, func() { j.Close() }, nil
 }

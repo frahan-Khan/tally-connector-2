@@ -21,9 +21,15 @@ func blob(b []byte) *windows.DataBlob {
 	return &windows.DataBlob{Size: uint32(len(b)), Data: &b[0]}
 }
 
-func Protect(plain []byte) ([]byte, error) {
+// Protect encrypts for this Windows user (userScope, the per-user install) or for this machine (the service install,
+// whose service account must read what an administrator stored).
+func Protect(plain []byte, userScope bool) ([]byte, error) {
+	flags := uint32(windows.CRYPTPROTECT_UI_FORBIDDEN)
+	if !userScope {
+		flags |= windows.CRYPTPROTECT_LOCAL_MACHINE
+	}
 	var out windows.DataBlob
-	if err := windows.CryptProtectData(blob(plain), nil, blob(entropy), 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN|windows.CRYPTPROTECT_LOCAL_MACHINE, &out); err != nil {
+	if err := windows.CryptProtectData(blob(plain), nil, blob(entropy), 0, nil, flags, &out); err != nil {
 		return nil, err
 	}
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))

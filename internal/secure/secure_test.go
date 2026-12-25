@@ -6,7 +6,13 @@ import (
 )
 
 func TestRoundTrip(t *testing.T) {
-	enc, err := Protect([]byte("secret-value"))
+	for _, user := range []bool{false, true} {
+		roundTrip(t, user)
+	}
+}
+
+func roundTrip(t *testing.T, userScope bool) {
+	enc, err := Protect([]byte("secret-value"), userScope)
 	if err != nil {
 		t.Fatal(err)
 	}

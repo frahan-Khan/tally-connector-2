@@ -26,18 +26,25 @@ type Config struct {
 	VerifyCode string `json:"verifyCode,omitempty"`
 }
 
-// Dir is where the agent keeps its files: TALLY_AGENT_HOME, else %ProgramData%\TallyConnector2Agent.
+// Dir is where the agent keeps its files: TALLY_AGENT_HOME; else, for the per-user install made by the setup,
+// %LOCALAPPDATA%\ExcelTallyConnector; else %ProgramData%\ExcelTallyConnector (the service install).
 func Dir() string {
+	if override.dir != "" {
+		return override.dir
+	}
 	if d := os.Getenv("TALLY_AGENT_HOME"); d != "" {
+		return d
+	}
+	if d := PerUserDataDir(); d != "" {
 		return d
 	}
 	if runtime.GOOS == "windows" {
 		if pd := os.Getenv("ProgramData"); pd != "" {
-			return filepath.Join(pd, "TallyConnector2Agent")
+			return ServiceDataDir(pd)
 		}
 	}
 	h, _ := os.UserHomeDir()
-	return filepath.Join(h, ".tally-agent")
+	return filepath.Join(h, ".excel-tally-connector")
 }
 
 func Ensure() (string, error) {
@@ -49,7 +56,7 @@ func Ensure() (string, error) {
 	if err := os.MkdirAll(d, 0o700); err != nil {
 		return "", fmt.Errorf("cannot create %s (run as administrator?): %w", d, err)
 	}
-	if created && os.Getenv("TALLY_AGENT_HOME") == "" {
+	if created && os.Getenv("TALLY_AGENT_HOME") == "" && !PerUser() { // the per-user folder is already private to its user
 		if err := secure.RestrictDir(d); err != nil {
 			return "", fmt.Errorf("cannot restrict access to %s: %w", d, err)
 		}
@@ -84,7 +91,7 @@ func SaveSecret(secret string) error {
 	if err != nil {
 		return err
 	}
-	enc, err := secure.Protect([]byte(secret))
+	enc, err := secure.Protect([]byte(secret), PerUser())
 	if err != nil {
 		return err
 	}
